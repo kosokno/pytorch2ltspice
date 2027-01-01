@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 - Keep legacy spare input-port support for models whose first size-defining layer is Linear.
 - Fix the Gaussian policy test notebook's explicit CLK port for recurrent models.
 - Add automated Python-side regression tests for the exporter; declare pandas as a runtime dependency for sampling utilities.
+- Restore the existing modelgen output-activation regression test, synchronizing reference and generated model weights before comparison.
 
 ## 0.1.4 - 2026.03.21
 
