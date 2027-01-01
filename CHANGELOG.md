@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## 0.1.5 - Unreleased
+## 0.1.5 - 2027.01.01
 
 - Reject unsupported layers instead of silently omitting them from the exported network.
 - Support `nn.Linear(bias=False)` by exporting a zero bias.
