@@ -73,6 +73,10 @@ Include the generated file in LTspice:
 - Drive the `NNIN*` pins from your circuit.
 - Read the inference result from `NNOUT*`.
 
+For recurrent models, the default pin list includes `CLK`. When passing custom
+`input_ports`, include `CLK` explicitly; it is not a model feature. Unsupported
+layers raise an error instead of being silently omitted.
+
 ## Utilities
 
 Helper utilities are available under `pytorch2ltspice.utils`:
@@ -88,6 +92,20 @@ Example projects are available under [`examples/`](https://github.com/kosokno/py
 - `BUCK_VM_BI`: behavior-imitation controller for a voltage-mode buck converter.
 - `BUCK_VM_PPO`: PPO-based controller for a voltage-mode buck converter.
 - `BUCK_VM_GRU8x1`: recurrent controller examples using `GRUCell`.
+
+## Validation
+
+Install the development dependencies and run the Python-side regression tests:
+
+```bash
+pip install -e ".[dev]"
+python -m pytest
+```
+
+For simulator-level parity checks, run the existing notebooks in
+[`tools/utils_test/`](https://github.com/kosokno/pytorch2ltspice/tree/main/tools/utils_test)
+with LTspice, LTspicePowerSim, PyLTSpice, Plotly, and Jupyter installed.
+The Python-side tests do not replace the LTspice simulation checks.
 
 ## Related Projects
 
