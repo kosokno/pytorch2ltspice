@@ -37,12 +37,13 @@ Notes:
 - No default input voltage sources are emitted.
   - Parent circuits must drive NNIN* explicitly (legacy "default sources" were removed in earlier versions).
 - Recurrent Cells with .machine + CLK gating:
-  - If any Cell layer exists, `CLK` is automatically added as a subcircuit input.
+  - If any Cell layer exists, `CLK` is automatically added when input_ports is omitted;
+    custom input_ports must explicitly include CLK.
   - Each Cell uses a three-state (LO/LATCH/HI) .machine with LH*/LC* latches to capture previous outputs in the LATCH phase;
     no external SAMPLEHOLD subcircuits are emitted.
 - Feature node selection for Cells:
-  - For RNN/GRU/LSTM cells, the feature vector X is formed from the first `input_size` NNIN* nodes only.
-  - Control/state pins `CLK`, `HIN*`, `CIN*`, `LH*`, `LC*` are excluded from X.
+  - For RNN/GRU/LSTM cells, the feature vector X is formed from data nodes only.
+  - The external control pin `CLK` is excluded from the feature vector; hidden states are internal.
   - A strict length check enforces `len(features) == input_size` to catch wiring mistakes early.
 - GRU candidate state n and r-gate:
   - The reset gate r is applied element-wise AFTER forming (W_hh_n h + b_hh_n):
@@ -55,6 +56,7 @@ Notes:
   - HOUT*/LH* (and COUT*/LC* for LSTM) have 1k pull-downs to guarantee a defined 0 V initial value.
 """
 
+import math
 import torch
 import torch.nn as nn
 import numpy as np
@@ -65,23 +67,28 @@ def extract_layers(model):
     Extract layer info from an nn.Sequential model.
     - Linear: export weights (W) and bias (b)
     - Activations: ReLU / Sigmoid / Tanh
+    - Unknown layers raise NotImplementedError.
     - Cells: nn.RNNCell / nn.GRUCell / nn.LSTMCell (weights/biases, input_size, hidden_size, etc.)
     Only nn.Sequential is supported.
     """ 
     layers_info = []
     if isinstance(model, nn.Sequential):
-        for module in model:
-            if isinstance(module, nn.Linear):
+        for index, module in enumerate(model):
+            if type(module) is nn.Linear:
                 W = module.weight.detach().cpu().numpy()
-                b = module.bias.detach().cpu().numpy()
+                b = (
+                    module.bias.detach().cpu().numpy()
+                    if module.bias is not None
+                    else np.zeros(W.shape[0], dtype=W.dtype)
+                )
                 layers_info.append({"type": "linear", "W": W, "b": b})
-            elif isinstance(module, nn.ReLU):
+            elif type(module) is nn.ReLU:
                 layers_info.append({"type": "activation", "act": "ReLU"})
-            elif isinstance(module, nn.Sigmoid):
+            elif type(module) is nn.Sigmoid:
                 layers_info.append({"type": "activation", "act": "Sigmoid"})
-            elif isinstance(module, nn.Tanh):
+            elif type(module) is nn.Tanh:
                 layers_info.append({"type": "activation", "act": "Tanh"})
-            elif isinstance(module, nn.RNNCell):
+            elif type(module) is nn.RNNCell:
                 W_ih = module.weight_ih.detach().cpu().numpy()
                 W_hh = module.weight_hh.detach().cpu().numpy()
                 b_ih = module.bias_ih.detach().cpu().numpy() if module.bias_ih is not None else np.zeros(W_ih.shape[0])
@@ -96,7 +103,7 @@ def extract_layers(model):
                     "hidden_size": int(module.hidden_size),
                     "nonlin": getattr(module, "nonlinearity", "tanh"),
                 })
-            elif isinstance(module, nn.GRUCell):
+            elif type(module) is nn.GRUCell:
                 W_ih = module.weight_ih.detach().cpu().numpy()
                 W_hh = module.weight_hh.detach().cpu().numpy()
                 b_ih = module.bias_ih.detach().cpu().numpy() if module.bias_ih is not None else np.zeros(W_ih.shape[0])
@@ -110,7 +117,7 @@ def extract_layers(model):
                     "input_size": int(module.input_size),
                     "hidden_size": int(module.hidden_size),
                 })
-            elif isinstance(module, nn.LSTMCell):
+            elif type(module) is nn.LSTMCell:
                 W_ih = module.weight_ih.detach().cpu().numpy()
                 W_hh = module.weight_hh.detach().cpu().numpy()
                 b_ih = module.bias_ih.detach().cpu().numpy() if module.bias_ih is not None else np.zeros(W_ih.shape[0])
@@ -125,11 +132,44 @@ def extract_layers(model):
                     "hidden_size": int(module.hidden_size),
                 })
             else:
-                # Ignore unsupported modules
-                pass
+                raise NotImplementedError(
+                    f"Unsupported layer at index {index}: {type(module).__name__}."
+                )
+        if not layers_info:
+            raise ValueError("The sequential model must contain at least one supported layer.")
         return layers_info
     else:
         raise ValueError("Currently, only nn.Sequential models are supported.")
+
+def _format_coefficient(value):
+    """Format a finite coefficient without fixed decimal-place rounding."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Model weights and biases must be finite.")
+    precision = 9 if isinstance(value, (np.float16, np.float32)) else 17
+    return format(number, f".{precision}g")
+
+
+def _validate_ports(ports, label):
+    """Validate port names using LTspice's case-insensitive node naming."""
+    if isinstance(ports, (str, bytes)):
+        raise ValueError(f"{label} must be a sequence of port names.")
+    ports = list(ports)
+    for port in ports:
+        if (
+            not isinstance(port, str)
+            or not port
+            or not port.isascii()
+            or not port.isprintable()
+            or any(ch.isspace() for ch in port)
+            or port == "0"
+        ):
+            raise ValueError(f"Invalid {label} name: {port!r}.")
+    names = [port.upper() for port in ports]
+    if len(names) != len(set(names)):
+        raise ValueError(f"Duplicate {label} names (case-insensitive).")
+    return ports
+
 
 def generate_dot_product_expression(input_nodes, weights, neuron_index):
     """
@@ -140,7 +180,7 @@ def generate_dot_product_expression(input_nodes, weights, neuron_index):
     for i, node in enumerate(input_nodes):
         w_val = weights[neuron_index, i]
         # Force uppercase for node names.
-        terms.append(f"V({node.upper()})*({w_val:.6f})")
+        terms.append(f"V({node.upper()})*({_format_coefficient(w_val)})")
     expr = "+".join(terms)
     return expr.upper()
 
@@ -195,7 +235,9 @@ def generate_ltspice_subckt(
     based on the input dimension of the first linear layer.
 
     If at least one recurrent Cell layer (RNNCell/GRUCell/LSTMCell) exists, a `CLK` pin is added
-    to the subcircuit inputs automatically. The Cell layers are implemented with `.machine` blocks
+    when input_ports is omitted. Explicit input_ports must include CLK (case-insensitive).
+    CLK may appear anywhere in the input list and is not a model feature.
+    The Cell layers are implemented with `.machine` blocks
     that use a three-state LO/LATCH/HI sequence, capturing the previous outputs on LH*/LC* latch
     nodes during the LATCH phase and updating new values only when the machine reaches HI.
     No external SAMPLEHOLD elements are emitted.
@@ -212,8 +254,11 @@ def generate_ltspice_subckt(
         output_mask = [True, False, True]
     """
     netlist_lines = []
+    internal_nodes = set()
 
     full_output_count = _infer_output_count(layers_info)
+    if not full_output_count:
+        raise ValueError("Model must contain a Linear or recurrent Cell layer with nonzero output size.")
     if output_mask is not None:
         if len(output_mask) != full_output_count:
             raise ValueError(
@@ -240,48 +285,40 @@ def generate_ltspice_subckt(
         if layer["type"] == "linear":
             last_linear_idx = idx
     enable_output_prune = (output_mask is not None and not has_any_cell and last_linear_idx is not None)
-    selected_indices = [i for i, m in enumerate(output_mask or []) if m]
+    selected_indices = [i for i, m in enumerate(output_mask) if m] if output_mask is not None else []
     
-    # Auto-generate input ports if not provided
+    # Determine the model input size from the first size-defining layer.
+    # Keep legacy support for unused trailing custom ports before a Linear layer.
+    first_layer = next(
+        layer for layer in layers_info
+        if layer["type"] in ("linear", "rnncell", "grucell", "lstmcell")
+    )
+    input_dim = (
+        first_layer["W"].shape[1] if first_layer["type"] == "linear"
+        else first_layer["input_size"]
+    )
+    if input_dim <= 0:
+        raise ValueError("Model input dimension must be positive.")
+
     if input_ports is None:
-        # Determine base external inputs from the first layer that defines input size
-        input_ports = None
-        for layer in layers_info:
-            if layer["type"] == "linear":
-                in_dim = layer["W"].shape[1]
-                input_ports = [f"NNIN{i+1}" for i in range(in_dim)]
-                break
-            elif layer["type"] in ("rnncell", "grucell", "lstmcell"):
-                in_dim = layer["input_size"]
-                input_ports = [f"NNIN{i+1}" for i in range(in_dim)]
-                break
-        if input_ports is None:
-            input_ports = ["NNIN1"]
-
-        # If any recurrent cell exists anywhere, add only the CLK pin (states are internal nets)
+        input_ports = [f"NNIN{i+1}" for i in range(input_dim)]
         if has_any_cell:
-            input_ports += ["CLK"]
-    
-    # Initialize current nodes as the input ports (converted to uppercase)
-    current_nodes = [node.upper() for node in input_ports]
+            input_ports.append("CLK")
+    input_ports = _validate_ports(input_ports, "input port")
+    input_names = [port.upper() for port in input_ports]
+    if has_any_cell and "CLK" not in input_names:
+        raise ValueError("Recurrent models require a CLK input port when input_ports is specified.")
 
-    # Helper to select only feature nodes (exclude control/state like CLK/HIN*/CIN*)
-    def _feature_nodes(nodes):
-        nn = []
-        for n in nodes:
-            u = str(n).upper()
-            if u == "CLK":
-                continue
-            if u.startswith("HIN"):
-                continue
-            if u.startswith("CIN"):
-                continue
-            if u.startswith("LH"):
-                continue
-            if u.startswith("LC"):
-                continue
-            nn.append(u)
-        return nn
+    # CLK is a control pin, never a feature. Its position in the header is preserved.
+    current_nodes = [node for node in input_names if not (has_any_cell and node == "CLK")]
+    if len(current_nodes) < input_dim or (
+        first_layer["type"] != "linear" and len(current_nodes) != input_dim
+    ):
+        raise ValueError(
+            f"Model expects {input_dim} data inputs but {len(current_nodes)} were provided."
+        )
+    current_nodes = current_nodes[:input_dim]
+
     linear_layer_count = 0
     activation_layer_count = 0
     cell_layer_index = 0   # counts recurrent cells for unique naming
@@ -295,12 +332,10 @@ def generate_ltspice_subckt(
             b = layer["b"]
             out_dim = W.shape[0]
             in_dim = W.shape[1]
-            # Use only the inputs this Linear expects. If more nodes are present
-            # (e.g., because HIN*/CIN* were appended as ports), take the first
-            # in_dim nodes which correspond to the original NNIN* or prior layer outputs.
-            if len(current_nodes) < in_dim:
+            # External spare inputs were already trimmed. Internal dimensions must match.
+            if len(current_nodes) != in_dim:
                 raise ValueError(
-                    f"Linear layer expects {in_dim} inputs but only {len(current_nodes)} nodes are available."
+                    f"Linear layer expects {in_dim} inputs but {len(current_nodes)} nodes are available."
                 )
             in_nodes = current_nodes[:in_dim]
             new_nodes = []
@@ -314,9 +349,10 @@ def generate_ltspice_subckt(
                 # Define unique internal node names.
                 node_name = f"L{linear_layer_count}_{j+1}".upper()
                 new_nodes.append(node_name)
+                internal_nodes.add(node_name)
                 dot_expr = generate_dot_product_expression(in_nodes, W, j)
                 # Build expression using parentheses
-                expr = f"({dot_expr}+({b[j]:.6f}))".upper()
+                expr = f"({dot_expr}+({_format_coefficient(b[j])}))".upper()
                 # Use the parameter "V=" in the behavioral voltage source line.
                 netlist_lines.append(f"B{linear_layer_count}_{j+1} {node_name} 0 V={expr}")
             current_nodes = new_nodes
@@ -327,6 +363,7 @@ def generate_ltspice_subckt(
             for j, old_node in enumerate(current_nodes):
                 node_name = f"L_ACT{activation_layer_count}_{j+1}".upper()
                 new_nodes.append(node_name)
+                internal_nodes.add(node_name)
                 if layer["act"].upper() == "RELU":
                     # Use standard LTspice if() function with uppercase letters.
                     expr = f"(IF(V({old_node})>0,V({old_node}),0))".upper()
@@ -337,7 +374,7 @@ def generate_ltspice_subckt(
                     # Use LTspice built-in TANH
                     expr = f"(TANH(V({old_node})))".upper()
                 else:
-                    expr = f"(V({old_node}))".upper()
+                    raise NotImplementedError(f"Unsupported activation: {layer['act']}")
                 netlist_lines.append(f"B_ACT{activation_layer_count}_{j+1} {node_name} 0 V={expr}")
             current_nodes = new_nodes
             last_semantics = None
@@ -346,7 +383,7 @@ def generate_ltspice_subckt(
             cell_layer_index += 1
             in_dim = layer["input_size"]
             h_dim = layer["hidden_size"]
-            _feats = _feature_nodes(current_nodes)
+            _feats = current_nodes
             if len(_feats) != in_dim:
                 raise ValueError(f"Cell input_size={in_dim} but feature nodes={len(_feats)}")
             X = _feats[:in_dim]
@@ -360,6 +397,7 @@ def generate_ltspice_subckt(
                 latch_node = f"LH{cell_layer_index}_{j+1}".upper()
                 out_nodes.append(out_node)
                 lh_nodes.append(latch_node)
+                internal_nodes.update((out_node, latch_node))
                 netlist_lines.append(f"R_RNN{cell_layer_index}_{j+1} {out_nodes[j]} 0 1k")
                 netlist_lines.append(f"R_RNN{cell_layer_index}_LH{j+1} {lh_nodes[j]} 0 1k")
             netlist_lines.append(".machine")
@@ -372,17 +410,17 @@ def generate_ltspice_subckt(
             for j in range(h_dim):
                 netlist_lines.append(f".output ({lh_nodes[j]}) IF((state==1), V({out_nodes[j]}), V({lh_nodes[j]}))")
             for j in range(h_dim):
-                a_terms_x = '+'.join([f"V({X[i]})*({W_ih[j,i]:.6f})" for i in range(in_dim)])
-                a_terms_h = '+'.join([f"V({lh_nodes[i]})*({W_hh[j,i]:.6f})" for i in range(h_dim)])
+                a_terms_x = '+'.join([f"V({X[i]})*({_format_coefficient(W_ih[j,i])})" for i in range(in_dim)])
+                a_terms_h = '+'.join([f"V({lh_nodes[i]})*({_format_coefficient(W_hh[j,i])})" for i in range(h_dim)])
                 bias_val = float(b_ih[j]) + float(b_hh[j])
                 if a_terms_x and a_terms_h:
-                    a_sum = f"{a_terms_x}+{a_terms_h}+({bias_val:.6f})"
+                    a_sum = f"{a_terms_x}+{a_terms_h}+({_format_coefficient(bias_val)})"
                 elif a_terms_x:
-                    a_sum = f"{a_terms_x}+({bias_val:.6f})"
+                    a_sum = f"{a_terms_x}+({_format_coefficient(bias_val)})"
                 elif a_terms_h:
-                    a_sum = f"{a_terms_h}+({bias_val:.6f})"
+                    a_sum = f"{a_terms_h}+({_format_coefficient(bias_val)})"
                 else:
-                    a_sum = f"({bias_val:.6f})"
+                    a_sum = f"({_format_coefficient(bias_val)})"
                 if act == "relu":
                     next_h = f"(IF(({a_sum})>0,({a_sum}),0))"
                 else:
@@ -399,7 +437,7 @@ def generate_ltspice_subckt(
             H = layer["hidden_size"]
 
             # Use processed features for X; exclude CLK and latched state nets
-            _feats = _feature_nodes(current_nodes)
+            _feats = current_nodes
             if len(_feats) != in_dim:
                 raise ValueError(f"Cell input_size={in_dim} but feature nodes={len(_feats)}")
             X = _feats[:in_dim]
@@ -418,6 +456,7 @@ def generate_ltspice_subckt(
                 latch_name = f"LH{cell_layer_index}_{j+1}".upper()
                 out_nodes.append(node_name)
                 lh_nodes.append(latch_name)
+                internal_nodes.update((node_name, latch_name))
                 netlist_lines.append(f"R_GRU{cell_layer_index}_{j+1} {node_name} 0 1k")
                 netlist_lines.append(f"R_GRU{cell_layer_index}_LH{j+1} {latch_name} 0 1k")
 
@@ -427,6 +466,7 @@ def generate_ltspice_subckt(
             hh_nodes = [f"GRU{cell_layer_index}_HH{i+1}" for i in range(H)]
             nh_nodes = [f"GRU{cell_layer_index}_NH{i+1}" for i in range(H)]
             n_nodes = [f"GRU{cell_layer_index}_N{i+1}" for i in range(H)]
+            internal_nodes.update(r_nodes + z_nodes + nx_nodes + hh_nodes + nh_nodes + n_nodes)
 
             for i in range(H):
                 netlist_lines.append(f"R_GRU{cell_layer_index}_R{i+1} {r_nodes[i]} 0 1k")
@@ -447,9 +487,9 @@ def generate_ltspice_subckt(
                 netlist_lines.append(f".output ({lh_nodes[j]}) IF((state==1), V({out_nodes[j]}), V({lh_nodes[j]}))")
 
             for i in range(H):
-                ar_x = '+'.join([f"V({X[p]})*({Wi_r[i,p]:.6f})" for p in range(in_dim)]) if in_dim>0 else ''
-                ar_h = '+'.join([f"V({lh_nodes[q]})*({Wh_r[i,q]:.6f})" for q in range(H)]) if H>0 else ''
-                ar_bias = f"({float(bi_r[i] + bh_r[i]):.6f})"
+                ar_x = '+'.join([f"V({X[p]})*({_format_coefficient(Wi_r[i,p])})" for p in range(in_dim)]) if in_dim>0 else ''
+                ar_h = '+'.join([f"V({lh_nodes[q]})*({_format_coefficient(Wh_r[i,q])})" for q in range(H)]) if H>0 else ''
+                ar_bias = f"({_format_coefficient(float(bi_r[i]) + float(bh_r[i]))})"
                 if ar_x and ar_h:
                     ar_sum = f"{ar_x}+{ar_h}+{ar_bias}"
                 elif ar_x:
@@ -462,9 +502,9 @@ def generate_ltspice_subckt(
                 netlist_lines.append(f".output ({r_nodes[i]}) IF((state==2), {rexp}, V({r_nodes[i]}))")
 
             for j in range(H):
-                az_x = '+'.join([f"V({X[p]})*({Wi_z[j,p]:.6f})" for p in range(in_dim)]) if in_dim>0 else ''
-                az_h = '+'.join([f"V({lh_nodes[q]})*({Wh_z[j,q]:.6f})" for q in range(H)]) if H>0 else ''
-                az_bias = f"({float(bi_z[j] + bh_z[j]):.6f})"
+                az_x = '+'.join([f"V({X[p]})*({_format_coefficient(Wi_z[j,p])})" for p in range(in_dim)]) if in_dim>0 else ''
+                az_h = '+'.join([f"V({lh_nodes[q]})*({_format_coefficient(Wh_z[j,q])})" for q in range(H)]) if H>0 else ''
+                az_bias = f"({_format_coefficient(float(bi_z[j]) + float(bh_z[j]))})"
                 if az_x and az_h:
                     az_sum = f"{az_x}+{az_h}+{az_bias}"
                 elif az_x:
@@ -477,8 +517,8 @@ def generate_ltspice_subckt(
                 netlist_lines.append(f".output ({z_nodes[j]}) IF((state==2), {zexpr}, V({z_nodes[j]}))")
 
             for j in range(H):
-                nx_x = '+'.join([f"V({X[p]})*({Wi_n[j,p]:.6f})" for p in range(in_dim)]) if in_dim>0 else ''
-                nx_bias = f"({float(bi_n[j]):.6f})"
+                nx_x = '+'.join([f"V({X[p]})*({_format_coefficient(Wi_n[j,p])})" for p in range(in_dim)]) if in_dim>0 else ''
+                nx_bias = f"({_format_coefficient(bi_n[j])})"
                 if nx_x:
                     nx_sum = f"{nx_x}+{nx_bias}"
                 else:
@@ -486,8 +526,8 @@ def generate_ltspice_subckt(
                 netlist_lines.append(f".output ({nx_nodes[j]}) IF((state==2), ({nx_sum}), V({nx_nodes[j]}))")
 
             for j in range(H):
-                hh_terms = '+'.join([f"({Wh_n[j,i]:.6f})*V({lh_nodes[i]})" for i in range(H)]) if H>0 else ''
-                hh_bias  = f"({float(bh_n[j]):.6f})"
+                hh_terms = '+'.join([f"({_format_coefficient(Wh_n[j,i])})*V({lh_nodes[i]})" for i in range(H)]) if H>0 else ''
+                hh_bias  = f"({_format_coefficient(bh_n[j])})"
                 if hh_terms:
                     hh_sum = f"{hh_terms}+{hh_bias}"
                 else:
@@ -513,7 +553,7 @@ def generate_ltspice_subckt(
             in_dim = layer["input_size"]
             H = layer["hidden_size"]
             # Use processed features for X (exclude CLK and latched state nets)
-            _feats = _feature_nodes(current_nodes)
+            _feats = current_nodes
             if len(_feats) != in_dim:
                 raise ValueError(f"Cell input_size={in_dim} but feature nodes={len(_feats)}")
             X = _feats[:in_dim]
@@ -536,6 +576,7 @@ def generate_ltspice_subckt(
                 h_nodes.append(h_name)
                 lc_nodes.append(lc_name)
                 lh_nodes.append(lh_name)
+                internal_nodes.update((c_name, h_name, lc_name, lh_name))
                 netlist_lines.append(f"R_LSTM{cell_layer_index}_C{j+1} {c_name} 0 1k")
                 netlist_lines.append(f"R_LSTM{cell_layer_index}_H{j+1} {h_name} 0 1k")
                 netlist_lines.append(f"R_LSTM{cell_layer_index}_LC{j+1} {lc_name} 0 1k")
@@ -551,10 +592,10 @@ def generate_ltspice_subckt(
                 netlist_lines.append(f".output ({lh_nodes[j]}) IF((state==1), V({h_nodes[j]}), V({lh_nodes[j]}))")
                 netlist_lines.append(f".output ({lc_nodes[j]}) IF((state==1), V({c_nodes[j]}), V({lc_nodes[j]}))")
             for j in range(H):
-                ai = "+".join([f"V({X[i]})*({Wi_i[j,i]:.6f})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({Wh_i[j,i]:.6f})" for i in range(H)]) + f"+({float(bi_i[j]+bh_i[j]):.6f})"
-                af = "+".join([f"V({X[i]})*({Wi_f[j,i]:.6f})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({Wh_f[j,i]:.6f})" for i in range(H)]) + f"+({float(bi_f[j]+bh_f[j]):.6f})"
-                ag = "+".join([f"V({X[i]})*({Wi_g[j,i]:.6f})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({Wh_g[j,i]:.6f})" for i in range(H)]) + f"+({float(bi_g[j]+bh_g[j]):.6f})"
-                ao = "+".join([f"V({X[i]})*({Wi_o[j,i]:.6f})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({Wh_o[j,i]:.6f})" for i in range(H)]) + f"+({float(bi_o[j]+bh_o[j]):.6f})"
+                ai = "+".join([f"V({X[i]})*({_format_coefficient(Wi_i[j,i])})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({_format_coefficient(Wh_i[j,i])})" for i in range(H)]) + f"+({_format_coefficient(float(bi_i[j]) + float(bh_i[j]))})"
+                af = "+".join([f"V({X[i]})*({_format_coefficient(Wi_f[j,i])})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({_format_coefficient(Wh_f[j,i])})" for i in range(H)]) + f"+({_format_coefficient(float(bi_f[j]) + float(bh_f[j]))})"
+                ag = "+".join([f"V({X[i]})*({_format_coefficient(Wi_g[j,i])})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({_format_coefficient(Wh_g[j,i])})" for i in range(H)]) + f"+({_format_coefficient(float(bi_g[j]) + float(bh_g[j]))})"
+                ao = "+".join([f"V({X[i]})*({_format_coefficient(Wi_o[j,i])})" for i in range(in_dim)]) + "+" + "+".join([f"V({lh_nodes[i]})*({_format_coefficient(Wh_o[j,i])})" for i in range(H)]) + f"+({_format_coefficient(float(bi_o[j]) + float(bh_o[j]))})"
                 iexpr = f"(1/(1+EXP(-({ai}))))"
                 fexpr = f"(1/(1+EXP(-({af}))))"
                 gexpr = f"(TANH({ag}))"
@@ -569,13 +610,17 @@ def generate_ltspice_subckt(
             saved_c_nodes = [n.upper() for n in c_nodes]
             last_semantics = "lstm_h"
         else:
-            pass
+            raise NotImplementedError(f"Unsupported layer type: {layer['type']}")
 
     # Determine output ports and build header
     final_count = len(current_nodes)
+    expected_final_count = len(selected_indices) if pruned_outputs else full_output_count
+    if final_count != expected_final_count:
+        raise ValueError("Generated output dimension does not match the model output dimension.")
     if output_ports is None:
         output_ports = [f"NNOUT{i+1}" for i in range(full_output_count)]
-    if output_ports and len(output_ports) != full_output_count:
+    output_ports = _validate_ports(output_ports, "output port")
+    if len(output_ports) != full_output_count:
         raise ValueError(
             f"Output port count ({len(output_ports)}) does not match model output dimension ({full_output_count}). "
             f"Pass a list of {full_output_count} names to output_ports."
@@ -584,6 +629,12 @@ def generate_ltspice_subckt(
         header_ports = [output_ports[i] for i in selected_indices]
     else:
         header_ports = output_ports
+    output_names = {port.upper() for port in header_ports}
+    if set(input_names) & output_names:
+        raise ValueError("Input and output port names must be distinct.")
+    conflicts = (set(input_names) | output_names) & internal_nodes
+    if conflicts:
+        raise ValueError(f"Port names conflict with generated internal nodes: {', '.join(sorted(conflicts))}.")
     header = f".SUBCKT {subckt_name} " + " ".join(input_ports) + (" " + " ".join(header_ports) if header_ports else "")
     # Insert header at top of file
     netlist_lines.insert(0, header)
@@ -637,6 +688,8 @@ def export_model_to_ltspice(
     Extracts parameters from an nn.Sequential PyTorch model and exports an LTspice subcircuit
     netlist to a file. The file is written in ASCII encoding.
     - If output_ports is None, NNOUT* ports are auto-assigned; mismatch with model output size raises ValueError.
+    - Explicit input_ports for recurrent models must include CLK. Extra trailing data ports
+      are allowed when the first size-defining layer is Linear, for legacy schematic compatibility.
     - output_activation applies optional per-output activation at the final outputs (see generate_ltspice_subckt).
     - output_mask selects which outputs are exported while keeping the full output dimension checks.
     - Examples:

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.1.5 - Unreleased
+
+- Reject unsupported layers instead of silently omitting them from the exported network.
+- Support `nn.Linear(bias=False)` by exporting a zero bias.
+- Validate explicit recurrent input ports: require `CLK` and keep it separate from model features.
+- Validate input/output dimensions and port names, including case-insensitive duplicates and collisions with generated internal nodes.
+- Preserve small weights and biases with significant-digit formatting across Linear, RNNCell, GRUCell, and LSTMCell; reject non-finite coefficients.
+- Keep legacy spare input-port support for models whose first size-defining layer is Linear.
+- Fix the Gaussian policy test notebook's explicit CLK port for recurrent models.
+- Add automated Python-side regression tests for the exporter; declare pandas as a runtime dependency for sampling utilities.
+
 ## 0.1.4 - 2026.03.21
 
 - Fixed `build_model_from_sequential` so recurrent `forward()` paths do not apply `output_activation` twice.
